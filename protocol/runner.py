@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, phone_send_reason, phone_verify_reason, sms_send_failure, stage_for_url, transport_reason
 from consent import workspace_ids
 
 
@@ -168,7 +168,7 @@ def run(data):
                 self.last_oauth_error = 'email_otp_verification_failed'
                 return ''
             page = urlsplit(continue_url)
-            if (not self.mfa_verified or not mail_client or page.scheme != 'https'
+            if (not mail_client or page.scheme != 'https'
                     or page.netloc != 'auth.openai.com' or page.path.rstrip('/') != '/email-verification'):
                 self.last_oauth_error = 'email_otp_provider_required'
                 return ''
@@ -222,8 +222,7 @@ def run(data):
                 summary, retry = sms_send_failure(status, body, (phone, email, password, secret))
                 if not retry or response.headers.get('Retry-After'):
                     self.sms_error = summary
-                    if status == 403:
-                        self.phone_error = 'phone_forbidden'
+                    self.phone_error = phone_send_reason(status, body)
                     raise PhoneVerificationRequired(self.phone_error)
                 # Another send requires a new command from the user in this same session.
                 feedback = {'smsError': summary}
@@ -246,12 +245,15 @@ def run(data):
             code = read_code(emit, 'import_sms_code')
             self.phone_error = 'phone_verify_failed'
             response = self._phone_request('phone-otp/validate', {'code': code})
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
             if response.status_code != 200:
-                if response.status_code == 403:
-                    self.phone_error = 'phone_forbidden'
+                self.phone_error = phone_verify_reason(response.status_code, body)
                 raise PhoneVerificationRequired(self.phone_error)
-            body = response.json()
             if not isinstance(body, dict) or body.get('error'):
+                self.phone_error = phone_verify_reason(response.status_code, body)
                 raise PhoneVerificationRequired(self.phone_error)
             next_url = self._response_next_url(response, self.oauth_issuer)
             if not next_url or urlsplit(next_url).path.rstrip('/') in {'/phone-verification', '/add-phone'}:
@@ -406,7 +408,7 @@ def run(data):
         def authorize(url, expected, resume=False):
             def attempt(*, session_only=False):
                 try:
-                    return oauth.authorize_external_oauth_url(url, chat, expected_state=expected, user_agent=chat.ua, impersonate=chat.impersonate, email=email, password='' if session_only else password, mfa_client=None if session_only else ProgressMfa(secret, max_attempts=1), mail_client=read_code if data.get('mode') == 'reauth' else None, max_hops=20)
+                    return oauth.authorize_external_oauth_url(url, chat, expected_state=expected, user_agent=chat.ua, impersonate=chat.impersonate, email=email, password='' if session_only else password, mfa_client=None if session_only else ProgressMfa(secret, max_attempts=1), mail_client=read_code if data.get('mode') in {'reauth', 'import'} else None, max_hops=20)
                 except PhoneVerificationRequired:
                     return {'ok': False, 'error': 'phone_required'}
 

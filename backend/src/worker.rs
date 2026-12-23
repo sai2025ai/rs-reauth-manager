@@ -185,7 +185,7 @@ impl Worker {
             .write_all(&command)
             .await
             .map_err(|_| fault("验证信息未能送达授权进程，请查看任务结果"))?;
-        if self.managed.is_some() || expected == "import_phone" {
+        if self.managed.is_some() || matches!(expected, "import_phone" | "reauth_email_code") {
             self.input = Some(input);
         }
         Ok(())

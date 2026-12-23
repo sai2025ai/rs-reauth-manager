@@ -39,7 +39,9 @@ export const api = {
   importChangedEmail: (requestId: string, changeRequestId: string, repairJobId?: string) =>
     request('POST', 'api/import', { requestId, changeRequestId, repairJobId }).then(parseJobs),
   importPhone: (requestId: string, action: 'send' | 'verify', value: string, attempt?: number) => request('POST', 'api/import-phone', { requestId, action, value, attempt }).then(parseTick),
-  importBatch: (requestId: string, accounts: ImportRequest[]) => request('POST', 'api/import-batch', { requestId, accounts }).then(parseJobs),
+  importBatch: (requestId: string, accounts: ImportRequest[], concurrency?: number) => request('POST', 'api/import-batch', { requestId, accounts, ...(concurrency === undefined ? {} : { concurrency }) }).then(parseJobs),
+  stopImport: (requestId: string | null = null) => request('POST', 'api/stop-import', { requestId }).then(parseJobs),
+  clearImport: () => request('POST', 'api/clear-import', {}).then(parseJobs),
   accounts: () => request('GET', 'api/accounts').then(parseAccounts),
   jobs: () => request('GET', 'api/jobs').then(parseJobs),
   submit: (accountIds: string[], requestId: string) => request('POST', 'api/submit', { accountIds, requestId }).then(parseJobs),

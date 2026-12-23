@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'protocol'))
-from diagnostics import describe_failure, sms_send_failure, stage_for_url, transport_reason
+from diagnostics import describe_failure, phone_send_reason, phone_verify_reason, sms_send_failure, stage_for_url, transport_reason
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -33,10 +33,14 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(retry, allowed, code)
 
     def test_mfa_reasons_do_not_all_mean_wrong_secret(self):
-        cases = {'mfa_totp_factor_not_available': 'mfa_factor_missing', 'mfa_totp_secret_required': 'mfa_secret_missing', 'mfa_totp_provider_invalid': 'mfa_provider_invalid', 'mfa_totp_code_unavailable': 'mfa_code_unavailable', 'mfa_totp_rejected_400': 'mfa_code_rejected', 'mfa_issue_challenge_http_403': 'mfa_issue_failed', 'mfa_primary_factor_required': 'primary_factor_required'}
+        cases = {'mfa_totp_factor_not_available': 'mfa_factor_missing', 'mfa_totp_secret_required': 'mfa_secret_missing', 'mfa_totp_provider_invalid': 'mfa_provider_invalid', 'mfa_totp_code_unavailable': 'mfa_code_unavailable', 'mfa_totp_rejected_400': 'mfa_code_rejected', 'mfa_issue_challenge_http_403': 'mfa_issue_failed', 'mfa_primary_factor_required': 'primary_factor_required', 'account_deactivated': 'account_deactivated', 'account_deleted': 'account_deactivated', 'account_banned': 'account_deactivated'}
         for source, expected in cases.items():
             with self.subTest(source=source):
                 self.assertEqual(describe_failure({'error': source})['diagnostic']['reason'], expected)
+
+    def test_mfa_verify_deactivated_reports_account_not_code(self):
+        value = describe_failure({'error': 'account_deactivated'}, attempt={'stage': 'mfa_verify', 'httpStatus': 403})
+        self.assertEqual(value, {'code': 'account', 'diagnostic': {'stage': 'mfa_verify', 'reason': 'account_deactivated', 'httpStatus': 403}})
 
     def test_mfa_rate_limit_precedes_generic_mfa(self):
         for source in ['mfa_totp_rejected_429', 'email_otp_rejected_429']:
@@ -92,3 +96,15 @@ class DiagnosticTests(unittest.TestCase):
         for attempt in [{'stage': []}, {'stage': {}}, {'transport': 'private-password'}, {'transport': ['private-password']}]:
             self.assertNotIn('private-password', json.dumps(describe_failure(attempt=attempt)))
         self.assertEqual(describe_failure({'oauth_protocol': {'last_page_type': []}})['diagnostic']['stage'], 'unknown')
+
+    def test_phone_send_and_verify_error_classification(self):
+        self.assertEqual(phone_send_reason(403, {'error': {'code': 'fraud_guard'}}), 'phone_fraud_guard')
+        self.assertEqual(phone_send_reason(403, {'error': {'code': 'verify_geo_block'}}), 'phone_geo_blocked')
+        self.assertEqual(phone_send_reason(400, {'error': {'code': 'voip_phone_disallowed'}}), 'phone_voip_disallowed')
+        self.assertEqual(phone_send_reason(400, {'error': {'code': 'preauth_cookie_invalid'}}), 'session_expired')
+        self.assertEqual(phone_send_reason(429, {}), 'rate_limited')
+        self.assertEqual(phone_verify_reason(400, {'error': {'code': 'wrong_phone_otp_code'}}), 'phone_code_invalid')
+        self.assertEqual(phone_verify_reason(400, {'error': {'code': 'expired_code'}}), 'phone_code_expired')
+        self.assertEqual(phone_verify_reason(400, {'error': {'message': 'OTP code has expired'}}), 'phone_code_expired')
+        self.assertEqual(phone_verify_reason(400, {'error': {'code': 'max_verify_attempts'}}), 'phone_attempts_exhausted')
+        self.assertEqual(describe_failure({'error': 'session_expired'})['diagnostic'], {'stage': 'phone', 'reason': 'session_expired', 'httpStatus': None})

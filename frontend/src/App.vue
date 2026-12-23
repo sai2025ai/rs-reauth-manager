@@ -24,32 +24,43 @@ import { ZTag } from '@codex-proxy/ui/tag'
 import { displayTime, expiryInfo, isActive, jobTone, planLabel, planType, progress, resultMessage, statusText, statusTone } from './format'
 import { useReauthManager } from './useReauthManager'
 import { api } from './api'
-import type { Account } from './types'
+import type { Account, Job } from './types'
 
 const section = ref<'accounts' | 'config' | 'import' | 'email'>('accounts')
 const { accounts, jobs, blockedAccountIds, selected, loading, busy, enabled, error, search, plan, group, groupOptions, filter, page, pageSize, showConfirm, targets, jobOf, resultOf, ready, logoutReady, showLogout, logoutTargets, confirmLogout, submitLogout, chosenLogout, active, success, failed, eligibleCount, planOptions, filtered, visible, pageSelected, pageIndeterminate, loaded, chosen, selectOne, selectPage, showResults, load, setEnabled, confirm, submit, cancel, pageCandidates, showForce, forceTarget, forceSource, forceWorkspace, forceConfirmed, canForce, openForce, submitForce, selectsOriginalWorkspace, detectWorkspaces, showFreeFallback, freeTarget, freeSource, freeConfirmed, canFreeFallback, openFreeFallback, submitFreeFallback } = useReauthManager()
 const logRequestId = ref('')
 const logJob = computed(() => jobs.value.find(job => job.requestId === logRequestId.value))
 const showLogs = computed({ get: () => !!logRequestId.value, set: value => { if (!value) logRequestId.value = '' } })
-const emailCodeJob = computed(() => jobs.value.find(job => job.status === 'running' && job.step === 'reauth_email_code'))
-const emailCodeAccount = computed(() => accounts.value.find(account => account.id === emailCodeJob.value?.accountId))
-const emailCode = ref('')
-const emailCodeSending = ref(false)
-const emailCodeSentFor = ref('')
-watch(() => emailCodeJob.value?.requestId, () => { emailCode.value = '' })
-async function submitReauthEmailCode() {
-  const job = emailCodeJob.value
-  if (!job || emailCodeSending.value || emailCodeSentFor.value === job.requestId || !/^[0-9]{6}$/.test(emailCode.value)) return
-  emailCodeSending.value = true
+const emailCodeJobs = computed(() => jobs.value.filter(job => job.status === 'running' && job.step === 'reauth_email_code'))
+const emailCodeLabel = (job: Job) => {
+  const account = job.accountId ? accounts.value.find(item => item.id === job.accountId) : undefined
+  return account?.email || account?.name || job.label || job.accountId || job.requestId
+}
+const emailCodes = ref<Record<string, string>>({})
+const emailCodeSending = ref<Record<string, boolean>>({})
+const emailCodeSent = ref<Record<string, boolean>>({})
+watch(() => emailCodeJobs.value.map(job => job.requestId).join(','), () => {
+  const activeIds = new Set(emailCodeJobs.value.map(job => job.requestId))
+  for (const id of Object.keys(emailCodes.value)) {
+    if (!activeIds.has(id)) delete emailCodes.value[id]
+  }
+  for (const id of Object.keys(emailCodeSent.value)) {
+    if (!activeIds.has(id)) delete emailCodeSent.value[id]
+  }
+})
+async function submitReauthEmailCode(job: Job) {
+  const code = (emailCodes.value[job.requestId] || '').trim()
+  if (emailCodeSending.value[job.requestId] || emailCodeSent.value[job.requestId] || !/^[0-9]{6}$/.test(code)) return
+  emailCodeSending.value[job.requestId] = true
   error.value = ''
   try {
-    await api.reauthEmailCode(job.requestId, emailCode.value)
-    emailCodeSentFor.value = job.requestId
-    emailCode.value = ''
+    await api.reauthEmailCode(job.requestId, code)
+    emailCodeSent.value[job.requestId] = true
+    emailCodes.value[job.requestId] = ''
   } catch (e) {
     error.value = (e as Error).message
   } finally {
-    emailCodeSending.value = false
+    emailCodeSending.value[job.requestId] = false
   }
 }
 const statusOptions = [{ value: 'all', label: '全部状态' }, { value: 'error', label: '账号异常' }, { value: 'ready', label: '可重新授权' }, { value: 'active', label: '处理中' }, { value: 'failed', label: '本次未完成' }, { value: 'success', label: '本次成功' }, { value: 'invalid', label: '备注待检查' }, { value: 'disabled', label: '已停用' }]
@@ -90,15 +101,15 @@ const resultTone = (a: Account) => jobTone(resultOf(a))
       <ZSwitch class="master-switch" :model-value="enabled" :disabled="busy" :label="enabled ? '插件已开启' : '插件已关闭'" title="关闭后停止当前队列，并阻止新的重新授权任务" aria-label="插件总开关" @update:model-value="setEnabled" />
     </header>
     <Notice v-if="loaded && !enabled" tone="warning">插件已关闭，当前队列已停止，开启后才能提交重新授权、退出登录及导入任务</Notice>
-    <ZCard v-if="enabled && emailCodeJob" as="section" padding="compact" class="panel" aria-label="重新授权邮箱验证">
-      <form class="toolbar" @submit.prevent="submitReauthEmailCode">
-        <template v-if="emailCodeSentFor !== emailCodeJob.requestId">
-          <label for="reauth-email-code">{{ emailCodeAccount?.email || emailCodeAccount?.name || emailCodeJob.accountId }} 需要邮箱验证码</label>
-          <ZInput id="reauth-email-code" v-model="emailCode" class="search" inputmode="numeric" autocomplete="one-time-code" :maxlength="6" aria-label="六位邮箱验证码" />
-          <ZButton type="primary" native-type="submit" :loading="emailCodeSending" :disabled="emailCodeSending || !/^[0-9]{6}$/.test(emailCode)">提交验证码</ZButton>
+    <ZCard v-for="job in (enabled ? emailCodeJobs.filter(j => j.kind !== 'import' || section !== 'import') : [])" :key="job.requestId" as="section" padding="compact" class="panel" aria-label="邮箱验证码验证">
+      <form class="toolbar" @submit.prevent="submitReauthEmailCode(job)">
+        <template v-if="!emailCodeSent[job.requestId]">
+          <label :for="'reauth-email-code-' + job.requestId">{{ emailCodeLabel(job) }} 需要邮箱验证码</label>
+          <ZInput :id="'reauth-email-code-' + job.requestId" :model-value="emailCodes[job.requestId] || ''" class="search" inputmode="numeric" autocomplete="one-time-code" :maxlength="6" aria-label="六位邮箱验证码" @update:model-value="emailCodes[job.requestId] = String($event)" />
+          <ZButton type="primary" native-type="submit" :loading="!!emailCodeSending[job.requestId]" :disabled="!!emailCodeSending[job.requestId] || !/^[0-9]{6}$/.test((emailCodes[job.requestId] || '').trim())">提交验证码</ZButton>
         </template>
-        <span v-else role="status">验证码已提交，正在继续授权</span>
-        <ZButton :disabled="busy || emailCodeSending" @click="cancel(emailCodeJob)">取消该任务</ZButton>
+        <span v-else role="status">验证码已提交，正在继续{{ job.kind === 'import' ? '导入' : '授权' }}</span>
+        <ZButton :disabled="busy || !!emailCodeSending[job.requestId]" @click="cancel(job)">取消该任务</ZButton>
       </form>
     </ZCard>
     <Notice v-if="section !== 'accounts' && error" tone="danger" role="alert">{{ error }}</Notice>

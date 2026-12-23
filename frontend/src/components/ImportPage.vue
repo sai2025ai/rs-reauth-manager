@@ -24,7 +24,7 @@ const emit = defineEmits<{ submitted: [] }>()
 const options = ref<Options>({ groups: [], proxies: [] }), ready = ref(false), loading = ref(false), busy = ref(false), error = ref(''), message = ref('')
 const email = ref(''), password = ref(''), secret = ref(''), name = ref(''), workspace = ref(''), proxyId = ref('')
 const transport = ref<'http' | 'prefer_websocket'>('prefer_websocket'), enabled = ref(true), saveLogin = ref(true), notes = ref(''), groupIds = ref<string[]>([])
-const concurrency = ref(''), weight = ref('5')
+const concurrency = ref(''), batchConcurrency = ref('3'), weight = ref('5')
 const DEFAULT_MODELS = ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-5.6-terra', 'gpt-6.1-terra', 'gpt-6-sol', 'codex-auto-review']
 const models = ref(DEFAULT_MODELS.join('\n'))
 const modeOptions = [
@@ -39,7 +39,7 @@ const modelPanel = ref<HTMLDetailsElement>()
 const settingsExpanded = ref(false)
 const workspaceField = ref<InstanceType<typeof ZInput>>()
 const pasted = ref(false)
-type Field = 'paste' | 'email' | 'password' | 'secret' | 'batch' | 'proxy' | 'concurrency' | 'weight' | 'models'
+type Field = 'paste' | 'email' | 'password' | 'secret' | 'batch' | 'proxy' | 'concurrency' | 'batch-concurrency' | 'weight' | 'models'
 const issue = ref<{ field: Field; text: string }>()
 const loginIssue = computed(() => issue.value && ['paste', 'email', 'password', 'secret', 'batch'].includes(issue.value.field))
 function report(field: Field, text: string) {
@@ -68,6 +68,7 @@ function chooseWorkspace(id: string) {
 const batchJobs = computed(() => batchPrefix.value ? props.jobs.filter(j => j.requestId.startsWith(batchPrefix.value)) : [])
 const batchSummary = computed(() => ({ total: batchJobs.value.length, success: batchJobs.value.filter(j => j.status === 'success').length, pending: batchJobs.value.filter(isActive).length }))
 const pending = computed(() => props.jobs.some(isActive))
+const importPending = computed(() => props.jobs.some(j => j.kind === 'import' && isActive(j)))
 const phoneJob = computed(() => props.jobs.find(j => props.enabled && j.kind === 'import' && j.status === 'running'
   && ['import_phone', 'import_sms_sending', 'import_sms_code', 'import_sms_verifying'].includes(j.step)))
 watch(phoneJob, (current, previous) => {
@@ -129,6 +130,7 @@ async function submit() {
   try { loginProxyUrl = proxyAuth.value?.resolve() ?? '' }
   catch (e) { return report('proxy', (e as Error).message) }
   const limit = concurrency.value.trim() === '' ? null : Number(concurrency.value), w = Number(weight.value)
+  const batchLimit = batchConcurrency.value.trim() === '' ? 3 : Number(batchConcurrency.value)
   if (!batchMode.value && (!email.value.trim() || !password.value || !secret.value.trim())) {
     return report(!email.value.trim() ? 'email' : !password.value ? 'password' : 'secret', '请填写邮箱、密码和 2FA 验证器密钥')
   }
@@ -136,6 +138,7 @@ async function submit() {
   try { entries = batchMode.value ? parseImportCredentials(batchText.value) : [{ email: email.value.trim(), password: password.value, totpSecret: secret.value }] }
   catch (e) { return report('batch', (e as Error).message) }
   if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1 || limit > 4294967295)) return report('concurrency', '并发限制请留空或填写 1–4294967295 的整数')
+  if (batchMode.value && (!Number.isSafeInteger(batchLimit) || batchLimit < 1 || batchLimit > 8)) return report('batch-concurrency', '批量并发数请填写 1–8 的整数')
   if (!Number.isSafeInteger(w) || w < 1 || w > 100) return report('weight', '权重请填写 1–100 的整数')
   const allowedModels = modelIds.value
   if (!allowedModels.length || allowedModels.length > 256) return report('models', '模型列表需包含 1–256 个精确模型 ID')
@@ -144,8 +147,8 @@ async function submit() {
   try {
     const id = requestId()
     const bodies: ImportRequest[] = entries.map(({ email, password, totpSecret }) => ({ requestId: batchMode.value ? requestId() : id, email, password, totpSecret, name: batchMode.value ? email : name.value.trim() || email, workspaceId: workspace.value.trim(), transport: transport.value, outboundProxyId: proxyId.value, loginProxyUrl, saveLoginNotes: saveLogin.value, settings: { notes: notes.value, enabled: enabled.value, concurrencyLimit: limit, weight: w, modelAccess: { mode: 'allowlist', models: allowedModels }, groupIds: [...groupIds.value] } }))
-    if (new TextEncoder().encode(JSON.stringify({ requestId: id, accounts: bodies })).length > 131072) throw new Error('本批资料超过请求容量，请减少账号数量后提交')
-    if (batchMode.value) { await api.importBatch(id, bodies); batchPrefix.value = `${id}:import:` }
+    if (new TextEncoder().encode(JSON.stringify({ requestId: id, accounts: bodies, ...(batchMode.value ? { concurrency: batchLimit } : {}) })).length > 131072) throw new Error('本批资料超过请求容量，请减少账号数量后提交')
+    if (batchMode.value) { await api.importBatch(id, bodies, batchLimit); batchPrefix.value = `${id}:import:` }
     else { await api.importAccount(bodies[0]); batchPrefix.value = '' }
     password.value = ''; secret.value = ''; proxyAuth.value?.clear(); batchText.value = ''
     message.value = batchMode.value ? `${bodies.length} 个导入任务已排队，可在下方逐项查看进度` : '导入任务已提交，可在下方查看进度'
@@ -157,7 +160,46 @@ async function submit() {
 }
 onMounted(load)
 async function stopQueue() {
-  try { await api.cancel(); emit('submitted') }
+  try { await (importPending.value ? api.stopImport() : api.cancel()); emit('submitted') }
+  catch (e) { error.value = (e as Error).message }
+}
+const emailCodes = ref<Record<string, string>>({})
+const emailCodeSending = ref<Record<string, boolean>>({})
+const emailCodeSent = ref<Record<string, boolean>>({})
+const emailCodeErrors = ref<Record<string, string>>({})
+const waitingEmailJobs = computed(() => props.jobs.filter(j => j.kind === 'import' && j.status === 'running' && j.step === 'reauth_email_code'))
+watch(() => waitingEmailJobs.value.map(j => j.requestId).join(','), () => {
+  const activeIds = new Set(waitingEmailJobs.value.map(j => j.requestId))
+  for (const map of [emailCodes.value, emailCodeSent.value, emailCodeErrors.value]) {
+    for (const id of Object.keys(map)) {
+      if (!activeIds.has(id)) delete map[id]
+    }
+  }
+})
+async function submitImportEmailCode(job: Job) {
+  const code = (emailCodes.value[job.requestId] || '').trim()
+  if (emailCodeSending.value[job.requestId] || emailCodeSent.value[job.requestId] || !/^[0-9]{6}$/.test(code)) return
+  emailCodeSending.value[job.requestId] = true
+  emailCodeErrors.value[job.requestId] = ''
+  try {
+    await api.reauthEmailCode(job.requestId, code)
+    emailCodeSent.value[job.requestId] = true
+    emailCodes.value[job.requestId] = ''
+    emit('submitted')
+    await api.tick()
+    emit('submitted')
+  } catch (e) {
+    emailCodeErrors.value[job.requestId] = (e as Error).message
+  } finally {
+    emailCodeSending.value[job.requestId] = false
+  }
+}
+async function cancelImportJob(job: Job) {
+  try { await api.stopImport(job.requestId); emit('submitted') }
+  catch (e) { emailCodeErrors.value[job.requestId] = (e as Error).message }
+}
+async function clearImports() {
+  try { await api.clearImport(); batchPrefix.value = ''; emit('submitted') }
   catch (e) { error.value = (e as Error).message }
 }
 onUnmounted(() => { password.value = ''; secret.value = ''; proxyAuth.value?.clear(); batchText.value = '' })
@@ -178,6 +220,11 @@ onUnmounted(() => { password.value = ''; secret.value = ''; proxyAuth.value?.cle
                   placeholder="邮箱----密码----Base32 2FA 密钥，每行一个账号" aria-label="批量登录资料"
                   :aria-invalid="issue?.field === 'batch'" aria-describedby="import-batch-hint import-login-feedback" />
                 <small id="import-batch-hint">每行一个账号，最多 100 个，忽略空行和首尾空白，共用账号参数，名称使用各自邮箱</small>
+              </label>
+              <label v-if="batchMode" class="field-label">同时导入账号并发数（1–8）
+                <ZInput id="import-batch-concurrency" v-model="batchConcurrency" type="number" min="1" max="8" placeholder="默认 3"
+                  aria-label="批量导入并发数" :aria-invalid="issue?.field === 'batch-concurrency'" @input="clearIssue('batch-concurrency')" />
+                <small>同时登录的账号数，其余排队，失败后继续处理下一个，建议 1–3</small>
               </label>
               <template v-else>
                 <label class="field-label">粘贴登录资料
@@ -297,7 +344,7 @@ onUnmounted(() => { password.value = ''; secret.value = ''; proxyAuth.value?.cle
               <label v-if="!saveLogin" class="field-label">自定义备注
                 <ZTextarea v-model="notes" :rows="3" :maxlength="500" placeholder="最多 500 字" aria-label="导入账号备注" />
               </label>
-              <p v-if="batchMode" class="muted">按行依次导入，单个失败不影响后续账号，结果不确定时不自动重试，刷新页面后队列继续，插件重启后剩余资料失效</p>
+              <p v-if="batchMode" class="muted">按并发数批量导入，单个失败不影响后续账号，结果不确定时不自动重试，刷新页面后队列继续，插件重启后剩余资料失效</p>
             </div>
           </ZCard>
         </fieldset>
@@ -328,10 +375,28 @@ onUnmounted(() => { password.value = ''; secret.value = ''; proxyAuth.value?.cle
         </div>
         <span v-if="!lines.length" class="muted">{{ queued ? '等待开始导入…' : '暂无正在进行的导入任务' }}</span>
       </div>
+      <div v-if="props.enabled && waitingEmailJobs.length" class="import-email-list" aria-label="等待邮箱验证码的导入任务">
+        <form v-for="j in waitingEmailJobs" :key="j.requestId" class="import-email-otp" @submit.prevent="submitImportEmailCode(j)">
+          <span class="import-email-label">{{ j.label || j.requestId }}</span>
+          <template v-if="!emailCodeSent[j.requestId]">
+            <ZInput :id="'import-email-code-' + j.requestId" :model-value="emailCodes[j.requestId] || ''" class="import-email-code-input"
+              inputmode="numeric" autocomplete="one-time-code" :maxlength="6" placeholder="输入 6 位邮箱验证码"
+              aria-label="六位邮箱验证码" @update:model-value="emailCodes[j.requestId] = String($event)" />
+            <ZButton type="primary" size="small" native-type="submit" :loading="!!emailCodeSending[j.requestId]"
+              :disabled="!!emailCodeSending[j.requestId] || !/^[0-9]{6}$/.test((emailCodes[j.requestId] || '').trim())">提交验证码</ZButton>
+          </template>
+          <span v-else role="status" class="muted">验证码已提交，正在继续导入</span>
+          <ZButton size="small" :disabled="busy || !!emailCodeSending[j.requestId]" @click="cancelImportJob(j)">取消</ZButton>
+          <span v-if="emailCodeErrors[j.requestId]" role="alert" class="danger">{{ emailCodeErrors[j.requestId] }}</span>
+        </form>
+      </div>
     </ZCard>
 
     <ZCard v-if="completed.length" padding="none" class="import-card import-history" aria-labelledby="import-history-title">
-      <h3 id="import-history-title"><History :size="18" aria-hidden="true" />最近导入任务</h3>
+      <div class="import-row">
+        <h3 id="import-history-title"><History :size="18" aria-hidden="true" />最近导入任务</h3>
+        <ZButton variant="plain" :disabled="busy || importPending" @click="clearImports">清空导入结果</ZButton>
+      </div>
       <div class="import-scroll" tabindex="0" aria-label="已结束的导入任务">
         <article v-for="j in completed" :key="j.requestId" class="import-result">
           <span v-if="j.label">{{ j.label }}</span>

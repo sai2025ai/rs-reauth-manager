@@ -128,6 +128,7 @@ pub fn message(output: &Value, fallback: &str) -> String {
         _ => "登录协议",
     };
     let reason = match diagnostic["reason"].as_str().unwrap_or_default() {
+        "account_deactivated" => "账号已被停用或封禁",
         "password_rejected" => "上游拒绝邮箱或密码",
         "mfa_secret_missing" => "未提供 2FA 密钥",
         "mfa_factor_missing" => "未找到可用的 TOTP 验证器，不能据此判断密钥错误",
@@ -147,6 +148,22 @@ pub fn message(output: &Value, fallback: &str) -> String {
         "phone_send_failed" => "未能确认短信已发送，请核对手机号和区号，未自动重发",
         "phone_verify_failed" => "手机验证未完成，请核对验证码是否正确或已过期",
         "phone_forbidden" => "上游拒绝了手机验证请求，可能需要在官方登录页面完成安全验证",
+        "phone_number_invalid" => "手机号格式无效，请填写带国家区号的国际格式",
+        "phone_number_in_use" => "该手机号已被其他账号使用，请更换手机号",
+        "phone_max_usage_exceeded" => "该手机号绑定数量已达上限，请更换手机号",
+        "phone_recently_used" => "该手机号近期使用过，请稍后再试或更换手机号",
+        "phone_carrier_unknown" => "无法识别手机号运营商，请更换手机号",
+        "phone_voip_disallowed" => "不支持虚拟或网络电话号码，请更换手机号",
+        "phone_landline_disallowed" => "不支持固定电话号码，请使用可接收短信的移动号码",
+        "phone_suspended" => "该手机号已被 OpenAI 暂停使用，请更换手机号",
+        "phone_account_conflict" => "该手机号与现有账号冲突，请更换手机号",
+        "phone_method_unavailable" => "该账号当前无法使用手机号验证，请稍后再试",
+        "phone_fraud_guard" => "OpenAI 风控拦截，无法向该手机号发送验证码，请稍后再试或更换号码",
+        "phone_geo_blocked" => "当前区域不支持向该手机号发送验证码，请更换号码或稍后再试",
+        "phone_attempts_exhausted" => "尝试验证次数过多，请稍后再试",
+        "phone_code_invalid" => "验证码错误，请重新输入",
+        "phone_code_expired" => "验证码已过期，请重新发送验证码",
+        "session_expired" => "登录会话已过期，请取消后重新开始导入",
         "session_login_required" => {
             "继续授权时上游再次要求登录或 2FA，已停止，不重复提交密码或动态码"
         }

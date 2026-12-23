@@ -57,6 +57,8 @@ struct Job {
     logs: Vec<diagnostics::LogEntry>,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    concurrency: u32,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct WorkspaceChoice {
@@ -83,6 +85,7 @@ impl Job {
             automatic,
             logs: vec![diagnostics::lifecycle("任务已排队")],
             label: String::new(),
+            concurrency: 1,
         }
     }
     fn active(&self) -> bool {
@@ -183,6 +186,7 @@ impl Default for Queue {
 struct Manager {
     runtime: worker::Runtime,
     worker: Option<worker::Worker>,
+    import_workers: std::collections::BTreeMap<String, worker::Worker>,
     last_sms_failure: Option<(String, String)>,
     recovered: bool,
     imports: std::collections::BTreeMap<String, importing::Import>,
@@ -298,6 +302,8 @@ fn registration() -> ManagementRegistration {
             ("POST", "api/import"),
             ("POST", "api/import-batch"),
             ("POST", "api/import-phone"),
+            ("POST", "api/stop-import"),
+            ("POST", "api/clear-import"),
             ("GET", "api/email-changes"),
             ("GET", "api/email-settings"),
             ("POST", "api/email-settings"),
@@ -461,8 +467,10 @@ async fn rows(host: &HostClient) -> Result<Value, PluginFault> {
 fn protocol_error(code: &str) -> &'static str {
     match code {
         "credentials" => "备注格式、邮箱或 2FA 密钥无效",
+        "account" => "账号已被停用或封禁",
         "password" => "邮箱或密码错误，请检查原账号备注",
         "mfa" => "2FA 流程未完成，协议未提供具体原因，不能仅凭此提示判断密钥错误",
+        "phone" => "手机验证未完成，请核对手机号、区号或验证码",
         "human" => "上游要求人工验证，请手动完成授权",
         "workspace" => "无法匹配原账号工作区，已停止写回",
         "fallback_identity" => "无法确认同一用户的 Free 工作区，已停止写回",
@@ -482,9 +490,8 @@ impl Manager {
         for job in jobs.iter_mut().filter(|job| job["kind"] == "import") {
             if job["status"] == "running"
                 && let Some(current) = self
-                    .worker
-                    .as_ref()
-                    .filter(|w| job["requestId"] == w.request_id)
+                    .import_workers
+                    .get(job["requestId"].as_str().unwrap_or_default())
             {
                 let output = current
                     .output
@@ -496,6 +503,8 @@ impl Manager {
                         | "import_sms_sending"
                         | "import_sms_code"
                         | "import_sms_verifying"
+                        | "reauth_email_code"
+                        | "reauth_email_verifying"
                 ) {
                     job["step"] = json!(output.step);
                     if let Some(error) = &output.sms_error {
@@ -528,6 +537,13 @@ impl Manager {
             })
         {
             return Err(fault("授权会话已结束"));
+        }
+        if kind == "import" {
+            return self
+                .import_workers
+                .get_mut(request_id)
+                .filter(|worker| now().saturating_sub(worker.started) <= JOB_TIMEOUT_MS)
+                .ok_or_else(|| fault("授权会话已结束"));
         }
         self.worker
             .as_mut()
@@ -571,14 +587,106 @@ impl Manager {
         let (mut queue, version) = host::load(host).await?;
         self.imports
             .retain(|id, _| queue.jobs.iter().any(|j| j.request_id == *id && j.active()));
+        self.import_workers
+            .retain(|id, _| queue.jobs.iter().any(|j| j.request_id == *id && j.active()));
         if !queue.enabled {
             return Ok(());
         }
-        if self.worker.is_none() && automation::scan(host, &mut queue).await? {
+        if self.import_workers.is_empty()
+            && self.worker.is_none()
+            && automation::scan(host, &mut queue).await?
+        {
             host::save(host, &queue, version).await?;
             let loaded = host::load(host).await?;
             queue = loaded.0;
             return self.start_queued(host, queue, loaded.1).await;
+        }
+        let mut finished_imports = false;
+        let import_ids: Vec<_> = self.import_workers.keys().cloned().collect();
+        for id in import_ids {
+            if let Some(current) = self.import_workers.get_mut(&id)
+                && queue
+                    .jobs
+                    .iter()
+                    .any(|job| job.request_id == current.request_id && job.status == "running")
+            {
+                current.forward_requests(host, JOB_TIMEOUT_MS).await?;
+            }
+        }
+        for id in self.import_workers.keys().cloned().collect::<Vec<_>>() {
+            let finished = {
+                let current = self.import_workers.get_mut(&id).expect("checked import key");
+                let output = current
+                    .output
+                    .lock()
+                    .map_err(|_| fault("协议结果读取失败"))?
+                    .result
+                    .is_some();
+                if output {
+                    true
+                } else {
+                    let timed_out = now().saturating_sub(current.started) > JOB_TIMEOUT_MS;
+                    let exited = current
+                        .child
+                        .try_wait()
+                        .map_err(|_| fault("协议进程状态不可用"))?
+                        .is_some();
+                    timed_out || (exited && now().saturating_sub(current.started) > 5000)
+                }
+            };
+            if !finished {
+                continue;
+            }
+            let Some(current) = self.import_workers.remove(&id) else {
+                continue;
+            };
+            let (output, logs) = {
+                let mut data = current
+                    .output
+                    .lock()
+                    .map_err(|_| fault("协议结果读取失败"))?;
+                (data.result.take(), std::mem::take(&mut data.logs))
+            };
+            let position = queue
+                .jobs
+                .iter()
+                .position(|j| j.request_id == current.request_id);
+            let Some(position) = position else {
+                continue;
+            };
+            let job = &mut queue.jobs[position];
+            job.logs.extend(logs);
+            job.trim_logs();
+            if let Some(output) = output {
+                job.log("协议进程已返回结果，开始核对账号与宿主操作");
+                if output["event"] == "error"
+                    && output["diagnostic"]["stage"] == "phone_send"
+                    && let Some(error) = worker::sms_feedback(&output)
+                {
+                    self.last_sms_failure = Some((job.request_id.clone(), error));
+                }
+                importing::finish(host, job, &current, &output).await;
+            } else if now().saturating_sub(current.started) > JOB_TIMEOUT_MS {
+                job.finish("failed", "协议登录超时，未自动重试");
+            } else {
+                job.finish("failed", "协议进程已退出，未取得有效回调");
+            }
+            let (mut latest, revision) = host::load(host).await?;
+            if let Some(stored) = latest
+                .jobs
+                .iter_mut()
+                .find(|j| j.request_id == current.request_id)
+            {
+                *stored = queue.jobs[position].clone();
+            }
+            host::save(host, &latest, revision).await?;
+            finished_imports = true;
+        }
+        if finished_imports {
+            let loaded = host::load(host).await?;
+            queue = loaded.0;
+            let version = loaded.1;
+            return self.start_queued(host, queue, version).await;
         }
         if let Some(current) = self.worker.as_mut()
             && queue
@@ -829,16 +937,91 @@ impl Manager {
         mut queue: Queue,
         version: Option<u64>,
     ) -> Result<(), PluginFault> {
+        if self.worker.is_none() {
+            let running_imports = queue
+                .jobs
+                .iter()
+                .filter(|j| j.kind == "import" && j.status == "running")
+                .count();
+            let limit = queue
+                .jobs
+                .iter()
+                .filter(|j| j.kind == "import" && j.active())
+                .map(|j| j.concurrency.clamp(1, 8) as usize)
+                .max()
+                .unwrap_or(1);
+            let capacity = limit.saturating_sub(running_imports);
+            if capacity > 0 {
+                let starts: Vec<usize> = queue
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, j)| j.kind == "import" && j.status == "queued")
+                    .map(|(i, _)| i)
+                    .take(capacity)
+                    .collect();
+                if !starts.is_empty() {
+                    let mut started_ids = Vec::with_capacity(starts.len());
+                    for position in starts {
+                        let job = &mut queue.jobs[position];
+                        job.status = "running".into();
+                        job.step = "preparing".into();
+                        job.started_at = Some(now());
+                        job.log("开始核对导入资料、分组、代理及账号重复状态");
+                        started_ids.push(job.request_id.clone());
+                    }
+                    // 凭据发送前先一次性持久化意图，避免多并发下乐观锁版本冲突
+                    host::save(host, &queue, version).await?;
+                    for request_id in started_ids {
+                        let result = async {
+                            self.runtime.prepare().await?;
+                            let request = self
+                                .imports
+                                .remove(&request_id)
+                                .ok_or_else(|| fault("批量导入资料已失效，请重新提交"))?;
+                            importing::start(
+                                &mut self.runtime,
+                                host,
+                                request,
+                                request_id.clone(),
+                                queue.email_code_policy,
+                            )
+                            .await
+                        }
+                        .await;
+                        match result {
+                            Ok(worker) => {
+                                self.import_workers.insert(worker.request_id.clone(), worker);
+                            }
+                            Err(error) => {
+                                let (mut latest, revision) = host::load(host).await?;
+                                if let Some(job) =
+                                    latest.jobs.iter_mut().find(|j| j.request_id == request_id)
+                                {
+                                    job.finish("failed", &error.message);
+                                }
+                                host::save(host, &latest, revision).await?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if !self.import_workers.is_empty()
+            || queue
+                .jobs
+                .iter()
+                .any(|j| j.kind == "import" && j.status == "running")
+        {
+            return Ok(());
+        }
         if let Some(position) = queue.jobs.iter().position(|j| j.status == "queued") {
             let job = &mut queue.jobs[position];
             job.status = "running".into();
             job.step = "preparing".into();
             job.started_at = Some(now());
-            job.log(if job.kind == "import" {
-                "开始核对导入资料、分组、代理及账号重复状态"
-            } else {
-                "开始核对账号、代理、凭据版本及空闲状态"
-            });
+            job.log("开始核对账号、代理、凭据版本及空闲状态");
             if job.kind == "logout" {
                 queue
                     .auto_attempts
@@ -846,13 +1029,10 @@ impl Manager {
             }
             // 凭据发送前先持久化意图，中断任务不自动恢复
             host::save(host, &queue, version).await?;
-            let result=async {
+            let request_id = queue.jobs[position].request_id.clone();
+            let result = async {
                 self.runtime.prepare().await?;
-                let job=&queue.jobs[position];
-                if job.kind == "import" {
-                    let request = self.imports.remove(&job.request_id).ok_or_else(|| fault("批量导入资料已失效，请重新提交"))?;
-                    return importing::start(&mut self.runtime, host, request, job.request_id.clone()).await;
-                }
+                let job = &queue.jobs[position];
                 if job.kind == "logout" { return logout::start(&mut self.runtime, host, job).await }
                 let a=detail(host,&job.account_id).await?;
                 require_idle(&a)?;
@@ -882,21 +1062,23 @@ impl Manager {
                 let start=admin(host,"POST","/api/admin/accounts/oauth/start",Some(json!({"provider":"openai","name":a["name"],"accountId":a["id"]}))).await?;
                 let flow=start["flowId"].as_str().ok_or_else(||fault("RS 授权流程无效"))?.to_owned();
                 let input=json!({"mode":"reauth","emailCodePolicy":queue.email_code_policy,"notes":a["notes"],"email":a["email"],"authorizationUrl":start["authorizationUrl"],"accountId":a["accountId"],"userId":a["userId"],"forceWorkspaceId":job.force_workspace_id,"forceFree":job.free_fallback,"detectWorkspaces":job.kind == "workspace","requireOriginalWorkspace":job.selection_original_workspace_id.is_some() && job.force_workspace_id.is_none()});
-                let mut worker = self.runtime.start(input,proxy,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"],"scheduling":queue.scheduling}),job.request_id.clone()).await?;
+                let mut worker = self.runtime.start(input,proxy,flow,json!({"settings":settings(&a),"credentialRevision":a["_credentialRevision"],"scheduling":queue.scheduling}),request_id.clone()).await?;
                 worker.refresh_guard = guard;
                 Ok(worker)
             }.await;
             match result {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => {
-                    let (mut latest, version) = host::load(host).await?;
-                    let status = if latest.jobs[position].kind == "logout" {
-                        "review"
-                    } else {
-                        "failed"
-                    };
-                    latest.jobs[position].finish(status, &error.message);
-                    host::save(host, &latest, version).await?;
+                    let (mut latest, revision) = host::load(host).await?;
+                    if let Some(job) = latest.jobs.iter_mut().find(|j| j.request_id == request_id) {
+                        let status = if job.kind == "logout" {
+                            "review"
+                        } else {
+                            "failed"
+                        };
+                        job.finish(status, &error.message);
+                    }
+                    host::save(host, &latest, revision).await?;
                 }
             }
         }
@@ -1024,6 +1206,7 @@ async fn handle(
         host::save(&call.host, &queue, version).await?;
         if !queue.enabled {
             manager.worker.take();
+            manager.import_workers.clear();
             manager.imports.clear();
         }
         return Ok(queue.config_response());
@@ -1033,8 +1216,17 @@ async fn handle(
         "api/reauth-email-code" => {
             let request: ReauthEmailCode =
                 serde_json::from_slice(&call.payload).map_err(|_| fault("验证码请求格式无效"))?;
+            let kind = queue
+                .jobs
+                .iter()
+                .find(|job| job.request_id == request.request_id && job.status == "running")
+                .map(|job| job.kind.as_str())
+                .unwrap_or("reauth");
+            if !matches!(kind, "" | "reauth" | "import") {
+                return Err(fault("当前任务不支持提交邮箱验证码"));
+            }
             manager
-                .login_worker(&queue, &request.request_id, "reauth")?
+                .login_worker(&queue, &request.request_id, kind)?
                 .submit_login_input(worker::LoginInput::EmailCode(request.code))
                 .await?;
             return Ok(json!({"ok":true}));
@@ -1058,6 +1250,22 @@ async fn handle(
         "api/import-batch" => {
             return importing::submit_batch(manager, &call.host, &call.payload, queue, version)
                 .await;
+        }
+        "api/stop-import" => {
+            let request: Cancel =
+                serde_json::from_slice(&call.payload).map_err(|_| fault("停止参数无效"))?;
+            importing::stop(
+                manager,
+                &mut queue,
+                request.request_id.as_deref(),
+                "已停止当前导入，不会重新提交授权回调",
+            );
+        }
+        "api/clear-import" => {
+            if call.payload != b"{}" {
+                return Err(fault("清空参数无效"));
+            }
+            importing::clear(manager, &mut queue);
         }
         "api/submit" | "api/logout" | "api/workspace-detect" => {
             let logging_out = call.request.path == "api/logout";
@@ -1267,6 +1475,7 @@ async fn handle(
                 automatic: false,
                 logs: vec![diagnostics::lifecycle("任务已排队")],
                 label: String::new(),
+                concurrency: 0,
             });
         }
         "api/cancel" => {
@@ -1284,6 +1493,7 @@ async fn handle(
                 {
                     job.finish("cancelled", "已取消，不会重新提交授权回调");
                     manager.imports.remove(&job.request_id);
+                    manager.import_workers.remove(&job.request_id);
                     if manager
                         .worker
                         .as_ref()
@@ -1316,6 +1526,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = Arc::new(Mutex::new(Manager {
         runtime: worker::Runtime::new(),
         worker: None,
+        import_workers: Default::default(),
         last_sms_failure: None,
         recovered: false,
         imports: Default::default(),
@@ -1361,6 +1572,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SDK 生命周期线程可能仍持有处理器，退出前显式回收子进程和运行目录
     let mut manager = shutdown.lock().await;
     if let Some(mut worker) = manager.worker.take() {
+        let _ = worker.child.kill().await;
+    }
+    for (_, mut worker) in std::mem::take(&mut manager.import_workers) {
         let _ = worker.child.kill().await;
     }
     if let Some(mut pending) = manager.email_change.take() {

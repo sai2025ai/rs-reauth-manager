@@ -261,6 +261,7 @@ async fn launch(
     mut request: Import,
     id: String,
     proxy: (Route, Value),
+    email_code_policy: crate::EmailCodePolicy,
 ) -> Result<Worker, PluginFault> {
     let notes = validate(&mut request)?;
     let (proxy, proxy_snapshot) = proxy;
@@ -269,7 +270,7 @@ async fn launch(
         .as_str()
         .ok_or_else(|| fault("CPR 授权流程无效"))?
         .to_owned();
-    let input = json!({"mode":"import","manualPhone":true,"notes":notes,"email":request.email,"authorizationUrl":start["authorizationUrl"],"accountId":request.workspace_id});
+    let input = json!({"mode":"import","manualPhone":true,"emailCodePolicy":email_code_policy,"notes":notes,"email":request.email,"authorizationUrl":start["authorizationUrl"],"accountId":request.workspace_id});
     let snapshot = json!({"source":request.source,"email":request.email,"settings":request.settings,"transport":request.transport,"proxy":proxy_snapshot});
     runtime.start(input, proxy, flow, snapshot, id).await
 }
@@ -279,11 +280,12 @@ pub async fn start(
     host: &HostClient,
     mut request: Import,
     id: String,
+    email_code_policy: crate::EmailCodePolicy,
 ) -> Result<Worker, PluginFault> {
     validate(&mut request)?;
     let proxy = check_request(host, &request, None).await?;
     runtime.prepare().await?;
-    launch(runtime, host, request, id, proxy).await
+    launch(runtime, host, request, id, proxy, email_code_policy).await
 }
 
 pub async fn submit(
@@ -306,7 +308,10 @@ pub async fn submit(
                 job.change_request_id.as_ref() == Some(&change_id)
             });
             if let Some(repair_id) = input.repair_job_id.as_ref() {
-                if manager.worker.is_some() || queue.jobs.iter().any(Job::active) {
+                if manager.worker.is_some()
+                    || !manager.import_workers.is_empty()
+                    || queue.jobs.iter().any(Job::active)
+                {
                     return Err(fault("请等待当前授权队列结束后补写备注"));
                 }
                 let job = previous
@@ -344,7 +349,10 @@ pub async fn submit(
     if queue.jobs.iter().any(|j| j.request_id == id) {
         return Ok(json!({"jobs":queue.jobs}));
     }
-    if manager.worker.is_some() || queue.jobs.iter().any(Job::active) {
+    if manager.worker.is_some()
+        || !manager.import_workers.is_empty()
+        || queue.jobs.iter().any(Job::active)
+    {
         return Err(fault("请等待当前授权队列结束后导入账号"));
     }
     let proxy = check_request(host, &request, previous_account_id.as_deref()).await?;
@@ -359,10 +367,19 @@ pub async fn submit(
     job.log("导入参数、分组与代理已核对，创建 CPR 原生授权流程");
     queue.jobs.push(job);
     crate::trim_jobs(&mut queue);
+    let email_code_policy = queue.email_code_policy;
     crate::host::save(host, &queue, version).await?;
-    let result = launch(&mut manager.runtime, host, request, id.clone(), proxy).await;
+    let result = launch(
+        &mut manager.runtime,
+        host,
+        request,
+        id.clone(),
+        proxy,
+        email_code_policy,
+    )
+    .await;
     if let Ok(worker) = result {
-        manager.worker = Some(worker)
+        manager.import_workers.insert(id, worker);
     } else {
         let error = result.err().ok_or_else(|| fault("导入初始化失败"))?;
         let (mut latest, revision) = crate::host::load(host).await?;
@@ -379,6 +396,64 @@ pub async fn submit(
 struct Batch {
     request_id: String,
     accounts: Vec<Import>,
+    #[serde(default = "default_concurrency")]
+    concurrency: u32,
+}
+fn default_concurrency() -> u32 {
+    1
+}
+fn batch_concurrency(value: u32) -> u32 {
+    value.clamp(1, 8)
+}
+pub(crate) fn stop(
+    manager: &mut Manager,
+    queue: &mut Queue,
+    request_id: Option<&str>,
+    message: &str,
+) {
+    let ids: Vec<_> = queue
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.active()
+                && job.kind == "import"
+                && request_id.is_none_or(|id| {
+                    id == job.request_id || job.request_id.starts_with(&format!("{id}:import"))
+                })
+        })
+        .map(|job| job.request_id.clone())
+        .collect();
+    for id in &ids {
+        if let Some(job) = queue.jobs.iter_mut().find(|job| job.request_id == *id) {
+            job.finish("cancelled", message);
+        }
+        manager.imports.remove(id);
+        manager.import_workers.remove(id);
+    }
+    if manager
+        .last_sms_failure
+        .as_ref()
+        .is_some_and(|(id, _)| ids.iter().any(|stopped| stopped == id))
+    {
+        manager.last_sms_failure = None;
+    }
+}
+pub(crate) fn clear(manager: &mut Manager, queue: &mut Queue) {
+    queue
+        .jobs
+        .retain(|job| job.active() || job.kind != "import");
+    for (id, request) in std::mem::take(&mut manager.imports) {
+        if queue.jobs.iter().any(|job| job.request_id == id && job.active()) {
+            manager.imports.insert(id, request);
+        }
+    }
+    if manager
+        .last_sms_failure
+        .as_ref()
+        .is_some_and(|(id, _)| !queue.jobs.iter().any(|job| job.request_id == *id))
+    {
+        manager.last_sms_failure = None;
+    }
 }
 
 pub async fn submit_batch(
@@ -396,9 +471,12 @@ pub async fn submit_batch(
     if uuid::Uuid::parse_str(&batch.request_id).is_err()
         || batch.accounts.is_empty()
         || batch.accounts.len() > 100
+        || batch.concurrency == 0
+        || batch.concurrency > 8
     {
-        return Err(fault("每批需包含 1–100 个账号及有效任务标识"));
+        return Err(fault("每批需包含 1–100 个账号、有效任务标识及 1–8 的并发数"));
     }
+    let concurrency = batch_concurrency(batch.concurrency);
     let mut emails = std::collections::BTreeSet::new();
     for (index, request) in batch.accounts.iter_mut().enumerate() {
         validate(request).map_err(|_| {
@@ -425,13 +503,16 @@ pub async fn submit_batch(
             || existing
                 .iter()
                 .zip(&batch.accounts)
-                .any(|(j, r)| j.kind != "import" || j.label != r.email)
+                .any(|(j, r)| j.kind != "import" || j.label != r.email || j.concurrency != concurrency)
         {
             return Err(fault("任务标识已被其他批次使用"));
         }
         return Ok(json!({"jobs":queue.jobs}));
     }
-    if manager.worker.is_some() || queue.jobs.iter().any(Job::active) {
+    if manager.worker.is_some()
+        || !manager.import_workers.is_empty()
+        || queue.jobs.iter().any(Job::active)
+    {
         return Err(fault("请等待当前授权队列结束后导入账号"));
     }
     let accounts = crate::rows(host).await?;
@@ -452,10 +533,12 @@ pub async fn submit_batch(
             )));
         }
     }
+    manager.runtime.prepare().await?;
     for (index, request) in batch.accounts.iter().enumerate() {
         let mut job = Job::queued(format!("{prefix}{index}"), String::new(), false);
         job.kind = "import".into();
         job.label = request.email.clone();
+        job.concurrency = concurrency;
         queue.jobs.push(job);
     }
     crate::trim_jobs(&mut queue);
@@ -675,5 +758,64 @@ mod tests {
         assert!(s.validate(false).is_ok());
         s.model_access.models.push("gpt-*".into());
         assert!(s.validate(false).is_err());
+    }
+
+    #[test]
+    fn stop_and_clear_scrub_import_credentials_and_history() {
+        let mut manager = Manager {
+            runtime: crate::worker::Runtime::new(),
+            worker: None,
+            import_workers: Default::default(),
+            last_sms_failure: Some(("batch:import:0".into(), "sms failed".into())),
+            recovered: true,
+            imports: Default::default(),
+            email_change: None,
+        };
+        let mut queue = Queue::default();
+        let mut import_active = Job::queued("batch:import:0".into(), String::new(), false);
+        import_active.kind = "import".into();
+        import_active.concurrency = 3;
+        let mut import_done = Job::queued("batch:import:1".into(), String::new(), false);
+        import_done.kind = "import".into();
+        import_done.finish("failed", "账号已被停用或封禁");
+        let mut reauth_done = Job::queued("reauth:0".into(), "acc_1".into(), false);
+        reauth_done.kind = "reauth".into();
+        reauth_done.finish("success", "ok");
+        queue.jobs = vec![import_active, import_done, reauth_done];
+        manager.imports.insert(
+            "batch:import:0".into(),
+            Import {
+                request_id: "batch:import:0".into(),
+                email: "a@example.com".into(),
+                password: "secret".into(),
+                totp_secret: "JBSWY3DPEHPK3PXP".into(),
+                name: "a@example.com".into(),
+                workspace_id: String::new(),
+                transport: "prefer_websocket".into(),
+                outbound_proxy_id: String::new(),
+                login_proxy_url: String::new(),
+                save_login_notes: false,
+                settings: Settings {
+                    notes: String::new(),
+                    enabled: true,
+                    concurrency_limit: None,
+                    weight: 5,
+                    model_access: ModelAccess {
+                        mode: "allowlist".into(),
+                        models: vec!["gpt-5".into()],
+                    },
+                    group_ids: vec![],
+                },
+                source: Value::Null,
+            },
+        );
+        stop(&mut manager, &mut queue, Some("batch"), "已停止");
+        assert_eq!(queue.jobs[0].status, "cancelled");
+        assert!(manager.imports.is_empty());
+        assert!(manager.last_sms_failure.is_none());
+
+        clear(&mut manager, &mut queue);
+        assert_eq!(queue.jobs.len(), 1);
+        assert_eq!(queue.jobs[0].request_id, "reauth:0");
     }
 }

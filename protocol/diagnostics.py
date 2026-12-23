@@ -25,6 +25,37 @@ STAGES = {
 }
 REASONS = {
     'invalid_username_or_password': ('password', 'password_rejected'),
+    'invalid_credentials': ('password', 'password_rejected'),
+    'invalid_password': ('password', 'password_rejected'),
+    'account_deactivated': ('account', 'account_deactivated'),
+    'account_deleted': ('account', 'account_deactivated'),
+    'account_banned': ('account', 'account_deactivated'),
+    'phone_number_invalid': ('phone', 'phone_number_invalid'),
+    'invalid_phone_number': ('phone', 'phone_number_invalid'),
+    'phone_number_in_use': ('phone', 'phone_number_in_use'),
+    'phone_max_usage_exceeded': ('phone', 'phone_max_usage_exceeded'),
+    'phone_recently_used': ('phone', 'phone_recently_used'),
+    'phone_carrier_unknown': ('phone', 'phone_carrier_unknown'),
+    'voip_phone_disallowed': ('phone', 'phone_voip_disallowed'),
+    'phone_voip_disallowed': ('phone', 'phone_voip_disallowed'),
+    'landline_disallowed': ('phone', 'phone_landline_disallowed'),
+    'landline_not_supported': ('phone', 'phone_landline_disallowed'),
+    'phone_landline_disallowed': ('phone', 'phone_landline_disallowed'),
+    'phone_suspended': ('phone', 'phone_suspended'),
+    'phone_account_conflict': ('phone', 'phone_account_conflict'),
+    'add_phone_method_not_available': ('phone', 'phone_method_unavailable'),
+    'phone_method_unavailable': ('phone', 'phone_method_unavailable'),
+    'fraud_guard': ('phone', 'phone_fraud_guard'),
+    'phone_fraud_guard': ('phone', 'phone_fraud_guard'),
+    'verify_geo_block': ('phone', 'phone_geo_blocked'),
+    'phone_geo_blocked': ('phone', 'phone_geo_blocked'),
+    'max_verify_attempts': ('phone', 'phone_attempts_exhausted'),
+    'max_check_attempts': ('phone', 'phone_attempts_exhausted'),
+    'phone_attempts_exhausted': ('phone', 'phone_attempts_exhausted'),
+    'preauth_cookie_invalid': ('phone', 'session_expired'),
+    'phone_code_invalid': ('phone', 'phone_code_invalid'),
+    'phone_code_expired': ('phone', 'phone_code_expired'),
+    'session_expired': ('phone', 'session_expired'),
     'mfa_totp_secret_required': ('mfa', 'mfa_secret_missing'),
     'mfa_totp_factor_not_available': ('mfa', 'mfa_factor_missing'),
     'mfa_totp_provider_invalid': ('mfa', 'mfa_provider_invalid'),
@@ -33,9 +64,9 @@ REASONS = {
     'mfa_primary_factor_required': ('human', 'primary_factor_required'),
     'phone_required': ('human', 'phone_required'),
     'phone_challenge_invalid': ('human', 'phone_challenge_invalid'),
-    'phone_send_failed': ('human', 'phone_send_failed'),
-    'phone_verify_failed': ('human', 'phone_verify_failed'),
-    'phone_forbidden': ('human', 'phone_forbidden'),
+    'phone_send_failed': ('phone', 'phone_send_failed'),
+    'phone_verify_failed': ('phone', 'phone_verify_failed'),
+    'phone_forbidden': ('phone', 'phone_forbidden'),
     'add_phone_requires_sms_client': ('human', 'phone_required'),
     'session_login_required': ('human', 'session_login_required'),
     'email_otp_requires_mail_client': ('human', 'email_code_required'),
@@ -57,6 +88,102 @@ REASONS = {
     'workspace': ('workspace', 'workspace_unmatched'),
     'fallback_identity': ('fallback_identity', 'identity_unconfirmed'),
 }
+
+PHONE_REASONS = {reason for _, reason in REASONS.values() if reason.startswith('phone_')} | {'session_expired'}
+
+PHONE_KNOWN_CODES = {
+    'phone_number_invalid',
+    'invalid_phone_number',
+    'phone_number_in_use',
+    'phone_max_usage_exceeded',
+    'phone_recently_used',
+    'phone_carrier_unknown',
+    'voip_phone_disallowed',
+    'landline_disallowed',
+    'landline_not_supported',
+    'fraud_guard',
+    'verify_geo_block',
+    'max_verify_attempts',
+    'max_check_attempts',
+    'invalid_state',
+    'invalid_auth_step',
+    'preauth_cookie_invalid',
+    'phone_account_conflict',
+    'phone_suspended',
+    'add_phone_method_not_available',
+    'phone_number_not_supported',
+    'phone_verification_rate_limited',
+    'rate_limit_exceeded',
+    'too_many_requests',
+    'wrong_phone_otp_code',
+    'incorrect_code',
+    'expired_code',
+    'invalid_input',
+}
+
+
+def body_error_code(body):
+    body = body if isinstance(body, dict) else {}
+    error = body.get('error')
+    detail = body.get('detail')
+    fields = [item for item in (error, detail, body) if isinstance(item, dict)]
+
+    def first(*keys):
+        return next((item[key].strip() for item in fields for key in keys
+                     if isinstance(item.get(key), str) and item[key].strip()), '')
+
+    code = first('code', 'error_code')
+    if isinstance(error, str) and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_.-]*', error):
+        code = code or error
+    return code or first('type')
+
+
+def canonical_phone_reason(code, fallback='phone_send_failed'):
+    if code in {'invalid_state', 'invalid_auth_step', 'preauth_cookie_invalid'}:
+        return 'session_expired'
+    mapped = REASONS.get(code)
+    if mapped and mapped[1] in PHONE_REASONS:
+        return mapped[1]
+    return {
+        'phone_number_not_supported': 'phone_number_invalid',
+        'phone_verification_rate_limited': 'rate_limited',
+    }.get(code, fallback)
+
+
+def phone_send_reason(status, body):
+    code = body_error_code(body)
+    if code in PHONE_KNOWN_CODES or code in REASONS:
+        reason = canonical_phone_reason(code)
+        if reason != 'phone_send_failed':
+            return reason
+    if status == 429:
+        return 'rate_limited'
+    if status == 403:
+        return 'phone_forbidden'
+    return 'phone_send_failed'
+
+
+def phone_verify_reason(status, body):
+    code = body_error_code(body)
+    text = ' '.join(str((body or {}).get(k, '')) for k in ('error', 'detail', 'message')).lower() if isinstance(body, dict) else ''
+    if code in {'wrong_phone_otp_code', 'incorrect_code', 'invalid_input', ''}:
+        if 'expired' in text:
+            return 'phone_code_expired'
+        if status in {400, 401, 403, 422}:
+            return 'phone_code_invalid'
+    if code in {'expired_code', 'otp_expired'}:
+        return 'phone_code_expired'
+    if code in {'max_verify_attempts', 'max_check_attempts'}:
+        return 'phone_attempts_exhausted'
+    if code in PHONE_KNOWN_CODES or code in REASONS:
+        reason = canonical_phone_reason(code, 'phone_verify_failed')
+        if reason != 'phone_verify_failed':
+            return reason
+    if status == 429:
+        return 'rate_limited'
+    if status in {401, 403}:
+        return 'phone_code_invalid'
+    return 'phone_verify_failed'
 
 
 def stage_for_url(url):
@@ -194,6 +321,8 @@ def describe_failure(result=None, *, attempt=None, exception=None):
         detail = 'upstream_unavailable'
     elif status is not None and status >= 400:
         detail = 'http_rejected'
+    if detail in PHONE_REASONS and stage not in {'phone_send', 'phone_verify'}:
+        stage = 'phone'
     if re.fullmatch(r'(?:mfa_issue_challenge_http|mfa_totp_rejected|email_otp_rejected)_[1-5][0-9]{2}', reason):
         status = int(reason.rsplit('_', 1)[1])
         if status == 429:

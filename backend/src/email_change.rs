@@ -319,6 +319,7 @@ pub async fn begin(
     }
     if manager.email_change.is_some()
         || manager.worker.is_some()
+        || !manager.import_workers.is_empty()
         || queue.jobs.iter().any(|j| j.active())
     {
         return Err(fault("请等待当前任务结束后换绑"));

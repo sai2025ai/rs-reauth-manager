@@ -114,6 +114,15 @@
 .import-card .import-result { min-width: 0; padding-block: 14px 0; }
 .import-card .import-result > * { max-width: 100%; }
 .import-result :deep(button) { white-space: normal; height: auto; }
+.import-email-list { display: flex; flex-direction: column; gap: 8px; }
+.import-email-otp {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.import-email-label { font-size: var(--z-font-size-sm); font-weight: 600; }
+.import-email-code-input { width: 180px; }
 .import-card :deep(input), .import-card :deep(textarea) { scroll-margin-block: 72px; }
 @container import-form (min-width: 850px) {
   .import-form { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }

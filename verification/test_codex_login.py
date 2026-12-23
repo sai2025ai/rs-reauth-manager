@@ -317,10 +317,13 @@ class CodexLoginTests(unittest.TestCase):
         self.assertFalse(any(m.get('step') == 'reauth_email_code' for m in messages))
         self.assertFalse(any(u.endswith(('/email-otp/validate', '/oauth/token')) for _, _, u, _ in calls))
 
-    def test_mfa_email_challenge_import_reports_human_step(self):
+    def test_mfa_email_challenge_import_waits_for_manual_code_and_completes(self):
         messages, calls = self.execute(email_status=200)
-        self.assertEqual(messages[-1]['diagnostic']['reason'], 'email_code_required')
-        self.assertFalse(any(url.endswith('/email-otp/validate') for _, _, url, _ in calls))
+        self.assertIn({'event': 'step', 'step': 'reauth_email_code'}, messages)
+        self.assertEqual(messages[-1]['event'], 'complete')
+        self.assertEqual([(method, urlsplit(url).path) for _, method, url, _ in calls if 'email-otp' in url], [
+            ('GET', '/api/accounts/email-otp/send'), ('POST', '/api/accounts/email-otp/validate'),
+        ])
 
     def test_password_totp_direct_callback_rejects_token_for_other_workspace(self):
         messages, calls = self.execute(plan='plus', mode='reauth', target='personal-workspace', workspaces=[], verify_original=True, token_workspace='other-workspace')

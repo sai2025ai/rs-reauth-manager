@@ -42,6 +42,7 @@ function job(value: unknown): value is Job {
     && (value.smsError === undefined || typeof value.smsError === 'string' && value.smsError.length <= 800)
     && (value.phoneAttempt === undefined || typeof value.phoneAttempt === 'number' && Number.isSafeInteger(value.phoneAttempt) && value.phoneAttempt >= 0)
     && (value.label === undefined || typeof value.label === 'string' && value.label.length <= 254)
+    && (value.concurrency === undefined || typeof value.concurrency === 'number' && Number.isSafeInteger(value.concurrency) && value.concurrency >= 0 && value.concurrency <= 8)
     && typeof value.status === 'string' && ['queued', 'running', 'success', 'failed', 'review', 'interrupted', 'cancelled'].includes(value.status)
     && nullableTime(value.startedAt) && nullableTime(value.finishedAt)
     && (value.kind === undefined || typeof value.kind === 'string' && ['', 'reauth', 'import', 'logout', 'workspace'].includes(value.kind))
